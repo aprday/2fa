@@ -227,11 +227,13 @@ export function getTimeCode() {
         this.generation += 1;
         this.persistOffset();
         refreshTOTPsAfterClockChange();
+        notifyTrustedClockEnvironment('clock-synced');
         return true;
       }
 
       markSyncFailure() {
         this.status = Number.isFinite(this.offsetMs) ? 'cached' : 'local';
+        notifyTrustedClockEnvironment('clock-sync-failed');
       }
 
       hasClockDiscontinuity() {
@@ -255,6 +257,7 @@ export function getTimeCode() {
         }
         this.generation += 1;
         refreshTOTPsAfterClockChange();
+        notifyTrustedClockEnvironment('clock-discontinuity');
         return true;
       }
 
@@ -351,6 +354,16 @@ export function getTimeCode() {
 
     function syncServerTime() {
       return trustedClock.sync();
+    }
+
+    // Initial cached state is read by runtime construction. Subsequent clock
+    // transitions must also reach subscribers when there are no OTP commits.
+    function notifyTrustedClockEnvironment(reason) {
+      try {
+        if (typeof notifyThemeRuntimeEnvironment === 'function') notifyThemeRuntimeEnvironment(reason);
+      } catch (error) {
+        console.warn('时间状态通知失败:', error);
+      }
     }
 
     function refreshTOTPsAfterClockChange() {

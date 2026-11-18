@@ -1,12 +1,8 @@
-/**
- * OTP 计算模块
- * 包含 TOTP/HOTP 算法实现和相关辅助函数
- */
+/** OTP runtime assembly: one algorithm, one authoritative engine, one optional DOM adapter. */
+import { createOtpCalculator, createOtpEngine } from '../runtime/otpEngine.js';
+import { serializeBrowserFunction } from './browserSource.js';
+import { getOTPPresentationCode } from './otpPresentation.js';
 
-/**
- * 获取 OTP 计算相关代码
- * @returns {string} OTP JavaScript 代码
- */
 export function getOTPCode() {
 	return `    // ========== OTP 计算模块 ==========
 
@@ -767,29 +763,10 @@ export function getOTPCode() {
         return null;
       }
     }
-
-    function isOTPAnimationJobCurrent(animationJob) {
-      if (
-        !animationJob ||
-        animationJob.cancelled ||
-        getOTPAnimationMode() !== animationJob.animationMode ||
-        (!animationJob.isHOTP && getTrustedClockGeneration() !== animationJob.clockGeneration) ||
-        !canAnimateOTPElement(animationJob.otpElement) ||
-        !canAnimateOTPElement(animationJob.nextOtpElement) ||
-        animationJob.otpElement.textContent !== animationJob.currentToken ||
-        animationJob.nextOtpElement.textContent !== animationJob.nextToken ||
-        otpCalculator.getCurrentTimeWindow(animationJob.period) !== animationJob.window
-      ) {
-        return false;
-      }
-
-      const transitionState = otpTransitionStates.get(animationJob.otpElement);
-      return !!(
-        transitionState &&
-        transitionState.window === animationJob.window &&
-        transitionState.period === animationJob.period &&
-        transitionState.nextToken === animationJob.nextToken
-      );
+    function updateOTP(secretId, batch = null) {
+      const engine = getOtpEngine();
+      otpPresentation.renderCommitted(secretId, engine.readCommitted(secretId));
+      return engine.refreshOne(secretId, { batch });
     }
 
     // 在同一个布局帧中先读取所有卡片几何，再统一添加 class，保证交接起始时间一致
@@ -1281,24 +1258,15 @@ export function getOTPCode() {
     }
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('beforeunload', stopOTPWindowScheduler);
-    }
-
-    // 计算下一个OTP（保持向后兼容）
-    async function calculateNextOTP(secretObj) {
-      return await otpCalculator.calculateNextOTP(secretObj);
-    }
-
-    // 启动OTP倒计时（仅对TOTP有效，HOTP不需要倒计时）
-    function startOTPInterval(secretId, secretHint = null) {
-      const secret = secretHint || secrets.find(s => s.id === secretId);
-      if (!secret) return;
-
-      // HOTP 不需要倒计时，直接返回
-      if (secret.type && secret.type.toUpperCase() === 'HOTP') {
-        if (otpIntervals && Object.prototype.hasOwnProperty.call(otpIntervals, String(secretId))) {
-          clearInterval(otpIntervals[secretId]);
-          delete otpIntervals[secretId];
+      // beforeunload is cancellable. A BFCache page keeps the same engine and
+      // observers, but pauses its scheduler and clears transient presentation.
+      window.addEventListener('pagehide', event => {
+        if (event.persisted) {
+          if (otpEngineInstance) otpEngineInstance.suspend();
+          otpPresentation.reset('pagehide');
+        } else {
+          if (otpEngineInstance) otpEngineInstance.dispose();
+          otpPresentation.dispose();
         }
         otpWindowSchedulerEntries.delete(String(secretId));
         if (otpWindowSchedulerEntries.size === 0) stopOTPWindowScheduler();

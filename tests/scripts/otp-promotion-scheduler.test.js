@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { createAccountStore } from '../../src/ui/runtime/accountStore.js';
 import { getOTPCode } from '../../src/ui/scripts/otp.js';
 import { getTimeCode } from '../../src/ui/scripts/time.js';
 
@@ -188,8 +189,17 @@ function createHarness(periods = [30, 30]) {
 	const quietConsole = { error: vi.fn(), log: vi.fn(), warn: vi.fn() };
 
 	// The UI scripts are emitted into one browser scope, so evaluate them in the same way here.
+	const authoritativeStore = createAccountStore({ records: secrets });
+	const accountStore = {
+		...authoritativeStore,
+		getRecord(id) {
+			secretAccessStats.recordReads += 1;
+			return authoritativeStore.getRecord(id);
+		},
+	};
 	// eslint-disable-next-line no-new-func
 	const api = new Function(
+		'accountStore',
 		'Date',
 		'performance',
 		'fetch',
@@ -209,12 +219,15 @@ function createHarness(periods = [30, 30]) {
 		'otpIntervals',
 		`${getTimeCode()}${getOTPCode()}; return {
 			trustedClock,
+			getOtpEngine,
+			otpPresentation,
 			otpCalculator,
 			updateOTP,
 			startOTPInterval,
 			updateCountdown
 		};`,
 	)(
+		accountStore,
 		FakeDate,
 		{ now: () => state.monotonicMs },
 		vi.fn(),
@@ -273,6 +286,7 @@ function createHarness(periods = [30, 30]) {
 	}
 
 	return {
+		accountStore,
 		api,
 		domEvents,
 		elements,
@@ -460,18 +474,18 @@ describe('OTP promotion scheduling', () => {
 	it('does not reuse an in-flight result after the secret material changes', async () => {
 		const harness = createHarness([30]);
 		const staleUpdate = harness.api.updateOTP('a');
-		harness.secrets[0].secret = 'REPLACED-SECRET';
+		harness.accountStore.replaceRecords(harness.accountStore.getRecords().map((record) => ({ ...record, secret: 'REPLACED-SECRET' })));
 		const freshUpdate = harness.api.updateOTP('a');
 
 		expect(freshUpdate).not.toBe(staleUpdate);
 		expect(harness.generationCalls).toHaveLength(4);
 
-		await harness.resolvePair(2, 'fresh-current', 'fresh-next');
+		await harness.resolvePair(2, '345678', '456789');
 		await freshUpdate;
-		await harness.resolvePair(0, 'stale-current', 'stale-next');
+		await harness.resolvePair(0, '123456', '234567');
 		await staleUpdate;
 
-		expect(harness.elements['otp-a'].textContent).toBe('fresh-current');
-		expect(harness.elements['next-otp-a'].textContent).toBe('fresh-next');
+		expect(harness.elements['otp-a'].textContent).toBe('345678');
+		expect(harness.elements['next-otp-a'].textContent).toBe('456789');
 	});
 });
