@@ -2,95 +2,78 @@ name: Auto Sync Upstream
 
 on:
   schedule:
-    - cron: '7 16 * * *'
+    - cron: '13 17 * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: auto-sync-upstream
+  group: upstream-sync-default-branch
   cancel-in-progress: false
 
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: Checkout fork repository
+      - name: Checkout default branch
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
 
-      - name: Merge upstream into fork
+      - name: Merge upstream and maintain schedule
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
         run: |
           set -euo pipefail
-          repo="${{ github.repository }}"
-          owner="${repo%%/*}"
-          default_branch="${{ github.event.repository.default_branch }}"
-          parent=$(gh api "/repos/$repo" --jq '.parent.full_name // empty')
-          if [ -z "$parent" ]; then
-            echo "No upstream parent configured; nothing to sync."
-            exit 0
-          fi
-
-          upstream_branch=$(gh api "/repos/$repo" --jq '.parent.default_branch')
-          compare=$(gh api "/repos/$parent/compare/$upstream_branch...$owner:$default_branch")
-          behind=$(printf '%s' "$compare" | jq -r '.behind_by')
-          ahead=$(printf '%s' "$compare" | jq -r '.ahead_by')
-          status=$(printf '%s' "$compare" | jq -r '.status')
-          echo "Pre-sync compare: status=$status ahead=$ahead behind=$behind"
-          if [ "$behind" = "0" ]; then
-            echo "Fork already contains the latest upstream commit."
-            exit 0
-          fi
-
-          preserve_dir=$(mktemp -d)
-          if [ -d .github/workflows ]; then
-            cp -a .github/workflows "$preserve_dir/workflows"
-          fi
-
-          git remote remove upstream 2>/dev/null || true
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          metadata=$(gh api "repos/$REPO")
+          parent=$(jq -r '.parent.full_name // empty' <<< "$metadata")
+          upstream_branch=$(jq -r '.parent.default_branch // empty' <<< "$metadata")
+          [ -n "$parent" ] || { echo 'No accessible upstream parent.' >&2; exit 1; }
           git remote add upstream "https://github.com/$parent.git"
-          git fetch upstream "refs/heads/$upstream_branch:refs/remotes/upstream/$upstream_branch"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          if ! git merge --no-ff -X ours -m "chore: merge upstream updates" "upstream/$upstream_branch"; then
-            if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
-              echo "Resolving remaining conflicts in favor of fork customizations."
-              git checkout --ours -- .
-              git add -A
-            else
-              exit 1
+          git fetch --no-tags upstream "+refs/heads/$upstream_branch:refs/remotes/upstream/source"
+          upstream_sha=$(git rev-parse refs/remotes/upstream/source)
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo 'Already contains the latest upstream commit.'
+          else
+            if ! git merge --no-ff --no-commit "$upstream_sha"; then
+              # Workflow files belong to this fork; other conflicts need review.
+              mapfile -t conflicts < <(git diff --name-only --diff-filter=U)
+              if [ "${#conflicts[@]}" -eq 0 ]; then
+                echo 'Merge failed without resolvable file conflicts.' >&2
+                exit 1
+              fi
+              for path in "${conflicts[@]}"; do
+                case "$path" in
+                  .github/workflows/*) ;;
+                  *) echo "Upstream conflict requires review: $path" >&2; exit 1 ;;
+                esac
+              done
             fi
+            git restore --source=HEAD --staged --worktree -- .github/workflows
+            git commit -m 'chore: merge upstream updates preserving fork workflows'
           fi
-
-          rm -rf .github/workflows
-          if [ -d "$preserve_dir/workflows" ]; then
+          # A monthly commit prevents GitHub's 60-day schedule inactivity stop.
+          marker=.github/upstream-sync-activity.txt
+          month=$(date -u +%Y-%m)
+          if [ ! -f "$marker" ] || [ "$(cat "$marker")" != "$month" ]; then
             mkdir -p .github
-            cp -a "$preserve_dir/workflows" .github/workflows
+            printf '%s\n' "$month" > "$marker"
+            git add -- "$marker"
+            git commit -m 'chore: maintain upstream sync schedule'
           fi
-          git add -A
-          if ! git diff --cached --quiet; then
-            git commit --amend --no-edit
-          fi
-          git push origin HEAD:"refs/heads/$default_branch"
-
-      - name: Verify upstream is absorbed
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          repo="${{ github.repository }}"
-          owner="${repo%%/*}"
-          parent=$(gh api "/repos/$repo" --jq '.parent.full_name // empty')
-          [ -n "$parent" ] || exit 0
-          default_branch="${{ github.event.repository.default_branch }}"
-          upstream_branch=$(gh api "/repos/$repo" --jq '.parent.default_branch')
-          behind=$(gh api "/repos/$parent/compare/$upstream_branch...$owner:$default_branch" --jq '.behind_by')
-          if [ "$behind" != "0" ]; then
-            echo "Fork remains $behind commit(s) behind upstream." >&2
-            exit 1
-          fi
+          git merge-base --is-ancestor "$upstream_sha" HEAD
+          git push origin "HEAD:refs/heads/$BRANCH"
+          remote_sha=$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)
+          [ "$remote_sha" = "$(git rev-parse HEAD)" ] || { echo 'Remote changed during verification.' >&2; exit 1; }
+          echo "### Upstream sync verified" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Upstream: $parent ($upstream_branch)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Upstream commit: $upstream_sha" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Fork commit: $remote_sha" >> "$GITHUB_STEP_SUMMARY"
