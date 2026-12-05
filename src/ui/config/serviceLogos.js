@@ -578,6 +578,7 @@ export const SERVICE_FAMILY_ALIASES = {
 	'primevideo.com': 'amazon.com',
 	'protonvpn.com': 'proton.me',
 	'twitter.com': 'x.com',
+	'work.weixin.qq.com': 'wecom.cn',
 	'youtube.com': 'google.com',
 };
 
@@ -598,6 +599,7 @@ export const SERVICE_FAMILY_NAMES = {
 	'openai.com': 'OpenAI',
 	'paypal.com': 'PayPal',
 	'proton.me': 'Proton',
+	'wecom.cn': 'WeChat Work',
 	'x.com': 'X',
 };
 

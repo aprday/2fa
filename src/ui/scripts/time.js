@@ -367,38 +367,8 @@ export function getTimeCode() {
     }
 
     function refreshTOTPsAfterClockChange() {
-      if (typeof clearAllOTPAnimations === 'function') {
-        clearAllOTPAnimations();
-      }
-      if (typeof otpCalculator !== 'undefined' && typeof otpCalculator.clearCache === 'function') {
-        otpCalculator.clearCache();
-      }
-      if (typeof secrets === 'undefined' || !Array.isArray(secrets) || typeof updateOTP !== 'function') return;
-
-      if (typeof updateOTPSecretsInBatch === 'function') {
-        updateOTPSecretsInBatch(secrets);
-        secrets.forEach(secret => {
-          if (secret.type && secret.type.toUpperCase() === 'HOTP') return;
-          if (typeof updateCountdown === 'function') updateCountdown(secret.id, secret);
-        });
-        return;
-      }
-
-      const animationBatch = typeof createOTPAnimationBatch === 'function'
-        ? createOTPAnimationBatch()
-        : null;
-      secrets.forEach(secret => {
-        if (secret.type && secret.type.toUpperCase() === 'HOTP') return;
-        try {
-          updateOTP(secret.id, animationBatch, secret);
-        } catch (error) {
-          console.warn('校时后刷新OTP失败:', error);
-        }
-        if (typeof updateCountdown === 'function') updateCountdown(secret.id, secret);
-      });
-      if (animationBatch && typeof sealOTPAnimationBatch === 'function') {
-        sealOTPAnimationBatch(animationBatch);
-      }
+      if (typeof clearAllOTPAnimations === 'function') clearAllOTPAnimations();
+      if (typeof getOtpEngine === 'function') return getOtpEngine().clockChanged();
     }
 
 `;

@@ -41,93 +41,23 @@ async function createHarness(initialStorage = {}) {
 	const runtime = fixture.getThemeRuntime();
 	fixture.getOfficialAccountView();
 	return {
-		getItem: vi.fn((key) => values.get(key) ?? null),
-		setItem: vi.fn((key, value) => values.set(key, value)),
-	};
-}
-
-function createHarness(initialStorage = {}) {
-	const page = createPageDocument();
-	const localStorage = createStorage(initialStorage);
-	const window = {
-		addEventListener: vi.fn(),
-		innerHeight: 800,
-		visualViewport: null,
-	};
-	const quietConsole = { error: vi.fn(), log: vi.fn(), warn: vi.fn() };
-	const source = `
-    function escapeHTML(value) {
-      return String(value)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#039;');
-    }
-    async function updateOTP() {}
-    function startOTPInterval() {}
-    function hideSecretModal() {}
-    function hideQRModal() {}
-    function hideQRScanner() {}
-    function hideImportModal() {}
-    ${getStateCode()}
-    ${getCoreCode()}
-    ${getServiceAggregationCode()}
-    ${getSearchCode()}
-    return {
-      filterSecrets,
-      initSortDropdownOutsideClose,
-      renderFilteredSecrets,
-      ${overrides.i18n ? 'setLanguage,' : ''}
-      restoreGroupSortPreference,
-      restoreSortPreference,
-      restoreViewModePreference,
-      selectViewMode,
-      setSecrets(value) {
-        secrets = value;
-        filteredSecrets = [...value];
-      },
-      setOTPIntervals(value) {
-        otpIntervals = value;
-      },
-      getOTPIntervalIds() {
-        return Object.keys(otpIntervals);
-      }
-    };
-  `;
-
-	const clearInterval = vi.fn();
-	// eslint-disable-next-line no-new-func
-	const api = new Function(
-		'document',
-		'window',
-		'localStorage',
-		'console',
-		'setInterval',
-		'clearInterval',
-		'setTimeout',
-		'clearTimeout',
-		'ResizeObserver',
-		'requestAnimationFrame',
-		'cancelAnimationFrame',
-		'performance',
-		source,
-	)(
-		page.document,
-		window,
+		...fixture,
+		api,
+		runtime,
 		localStorage,
-		quietConsole,
-		vi.fn(() => 1),
+		navigator: window.navigator,
 		clearInterval,
-		vi.fn(() => 1),
-		vi.fn(),
-		undefined,
-		undefined,
-		undefined,
-		{ now: vi.fn(() => 0) },
-	);
-
-	return { ...page, api, clearInterval, localStorage, window };
+		setInterval,
+		calculations: { current, next },
+		async commitCodes(id, currentCode, nextCode) {
+			codes.set(String(id), { current: currentCode, next: nextCode });
+			await runtime.otp.refresh([id]);
+		},
+		dropdown: document.getElementById('sortDropdown'),
+		trigger: document.querySelector('#sortDropdown .sort-trigger'),
+		flatOption: document.querySelector('[data-view-mode="flat"]'),
+		groupedOption: document.querySelector('[data-view-mode="grouped"]'),
+	};
 }
 
 function secret(id, name, account = '') {
@@ -200,8 +130,167 @@ describe('smart aggregation rendering integration', () => {
 		expect(list.querySelector('h3').textContent).toBe('Gmail');
 	});
 
-	it('closes the sort dropdown with Escape and restores focus to its trigger', () => {
-		const { api, document, dropdown, flatOption, trigger, window } = createHarness();
+	it('renders accounts while computation is pending and retains a single presentation timer across redraws', async () => {
+		const h = await createHarness();
+		let settleCurrent;
+		let settleNext;
+		const current = new Promise((resolve) => {
+			settleCurrent = resolve;
+		});
+		const next = new Promise((resolve) => {
+			settleNext = resolve;
+		});
+		h.calculations.current.mockImplementation(() => current);
+		h.calculations.next.mockImplementation(() => next);
+		const records = TEST_SECRETS.slice(0, 2);
+		h.api.setSecrets(records);
+		h.api.renderFilteredSecrets();
+		expect(h.document.querySelectorAll('.secret-card')).toHaveLength(2);
+		expect(h.runtime.otp.readCommitted('google')).toBeNull();
+		expect(h.api.getOTPIntervalIds()).toEqual([]);
+		expect(h.setInterval.mock.calls.filter(([, delay]) => delay === 1000)).toHaveLength(1);
+		const calculationCount = h.calculations.current.mock.calls.length;
+		h.api.renderFilteredSecrets();
+		expect(h.calculations.current).toHaveBeenCalledTimes(calculationCount);
+		const completed = h.runtime.otp.refresh(records.map((record) => record.id));
+		settleCurrent('111111');
+		settleNext('222222');
+		await completed;
+		expect(h.document.getElementById('otp-google').textContent).toBe('111111');
+		expect(h.document.getElementById('next-otp-gmail').textContent).toBe('222222');
+		expect(h.setInterval.mock.calls.filter(([, delay]) => delay === 1000)).toHaveLength(1);
+	});
+
+	it('searches displayed family names in grouped and flat views', async () => {
+		const { api, document } = await createHarness();
+		const familySecrets = [
+			secret('gmail', 'Gmail', 'mail@example.com'),
+			secret('youtube', 'YouTube', 'video@example.com'),
+			secret('outlook', 'Outlook', 'work@example.com'),
+			secret('onedrive', 'OneDrive', 'files@example.com'),
+			secret('aws', 'AWS', 'cloud@example.com'),
+			secret('prime-video', 'Prime Video', 'watch@example.com'),
+		];
+		const expectedFamilies = [
+			['Google', ['Gmail', 'YouTube']],
+			['Microsoft', ['Outlook', 'OneDrive']],
+			['Amazon', ['AWS', 'Prime Video']],
+		];
+		const list = document.getElementById('secretsList');
+
+		api.setSecrets(familySecrets);
+		for (const [familyName, expectedNames] of expectedFamilies) {
+			await api.filterSecrets(familyName);
+
+			expect(list.querySelectorAll('.service-group')).toHaveLength(1);
+			expect(list.querySelector('.service-group-title').textContent).toBe(familyName);
+			expect(Array.from(list.querySelectorAll('h3')).map((node) => node.textContent)).toEqual(expectedNames);
+		}
+
+		await api.selectViewMode('flat');
+		for (const [familyName, expectedNames] of expectedFamilies) {
+			await api.filterSecrets(familyName);
+
+			expect(list.querySelectorAll('.service-group')).toHaveLength(0);
+			expect(Array.from(list.querySelectorAll('h3')).map((node) => node.textContent)).toEqual(expectedNames);
+		}
+
+		await api.filterSecrets('files@example.com');
+		expect(Array.from(list.querySelectorAll('h3')).map((node) => node.textContent)).toEqual(['OneDrive']);
+	});
+
+	it('keeps family-name search working after replacing an item with the same service name', async () => {
+		const { api, document } = await createHarness();
+		const editedSecrets = [secret('gmail', 'Gmail', 'before@example.com'), secret('youtube', 'YouTube', 'video@example.com')];
+
+		api.setSecrets(editedSecrets);
+		await api.filterSecrets('google');
+		editedSecrets[0] = secret('gmail', 'Gmail', 'after@example.com');
+		api.setSecrets(editedSecrets);
+		await api.filterSecrets('google');
+
+		const list = document.getElementById('secretsList');
+		expect(Array.from(list.querySelectorAll('h3')).map((node) => node.textContent)).toEqual(['Gmail', 'YouTube']);
+		expect(Array.from(list.querySelectorAll('p')).map((node) => node.textContent)).toContain('after@example.com');
+	});
+
+	it('uses the smart service resolver for card logos', async () => {
+		const { api } = await createHarness();
+
+		expect(api.getServiceLogo('GoogleCloud')).toBe('/api/favicon/cloud.google.com');
+		expect(api.getServiceLogo('AWSConsole')).toBe('/api/favicon/aws.amazon.com');
+		expect(api.getServiceLogo('AppleMusic')).toBe('/api/favicon/music.apple.com');
+		expect(api.getServiceLogo('GitHubEnterprise')).toBe('/api/favicon/github.com');
+		expect(api.getServiceLogo('Google Cloud Platform')).toBe('/api/favicon/cloud.google.com');
+		expect(api.getServiceLogo('gmail.user@example.com')).toBeNull();
+		expect(api.getServiceLogo('github.com.evil.example')).toBeNull();
+	});
+
+	it('searches the displayed other-services heading', async () => {
+		const { api, document } = await createHarness();
+		api.setSecrets([
+			secret('google', 'Google', 'owner@example.com'),
+			secret('gmail', 'Gmail', 'mail@example.com'),
+			secret('github', 'GitHub', 'code@example.com'),
+			secret('discord', 'Discord', 'chat@example.com'),
+		]);
+
+		await api.filterSecrets('其他服务');
+
+		const list = document.getElementById('secretsList');
+		expect(list.querySelector('.service-group-title').textContent).toBe('其他服务');
+		expect(list.querySelector('.service-group-count').textContent).toBe('2 个');
+		expect(Array.from(list.querySelectorAll('h3')).map((node) => node.textContent)).toEqual(['GitHub', 'Discord']);
+	});
+
+	it('shows no heading when no service has two or more accounts', async () => {
+		const { api, document } = await createHarness();
+		api.restoreViewModePreference();
+		api.setSecrets([secret('github', 'GitHub', 'code@example.com'), secret('discord', 'Discord', 'chat@example.com')]);
+		await api.renderFilteredSecrets();
+
+		const list = document.getElementById('secretsList');
+		expect(list.classList.contains('is-grouped')).toBe(true);
+		expect(list.querySelectorAll('.service-group-header')).toHaveLength(0);
+		expect(list.querySelectorAll('.service-group-grid')).toHaveLength(1);
+		expect(list.querySelectorAll('.secret-card')).toHaveLength(2);
+
+		// Adding a second account of a service brings the headings back.
+		api.setSecrets([
+			secret('github', 'GitHub', 'code@example.com'),
+			secret('github-work', 'GitHub', 'work@example.com'),
+			secret('discord', 'Discord', 'chat@example.com'),
+		]);
+		await api.renderFilteredSecrets();
+		expect(Array.from(list.querySelectorAll('.service-group-title')).map((node) => node.textContent)).toEqual(['GitHub', '其他服务']);
+	});
+
+	it('does not copy failed eight-digit OTPs or DOM forgeries and copies only committed values', async () => {
+		const h = await createHarness();
+		h.api.setSecrets([{ id: 'eight', name: 'Eight digit', digits: 8, secret: 'JBSWY3DPEHPK3PXP' }]);
+		await h.runtime.otp.refresh(['eight']);
+		await h.api.copyOTP('eight');
+		await h.api.copyNextOTP('eight');
+		expect(h.navigator.clipboard.writeText).not.toHaveBeenCalled();
+		const current = h.document.getElementById('otp-eight');
+		const next = h.document.getElementById('next-otp-eight');
+		current.textContent = '99999999';
+		next.textContent = '88888888';
+		await h.api.copyOTP('eight');
+		await h.api.copyNextOTP('eight');
+		expect(h.navigator.clipboard.writeText).not.toHaveBeenCalled();
+		await h.commitCodes('eight', '12345678', '87654321');
+		current.textContent = '99999999';
+		next.textContent = '88888888';
+		await h.api.copyOTP('eight');
+		await h.api.copyNextOTP('eight');
+		expect(h.navigator.clipboard.writeText.mock.calls).toEqual([['12345678'], ['87654321']]);
+		expect(current.textContent).toBe('12345678');
+		expect(next.textContent).toBe('87654321');
+	});
+
+	it('closes the sort dropdown with Escape and restores focus to its trigger', async () => {
+		const { api, document, dropdown, flatOption, trigger, window } = await createHarness();
 		flatOption.focus();
 		dropdown.setAttribute('open', '');
 		api.initSortDropdownOutsideClose();

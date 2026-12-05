@@ -44,6 +44,18 @@ describe('service identity resolution', () => {
 		expect(api.resolveServiceDomain('GoogleDriveBackup')).toBe('drive.google.com');
 	});
 
+	it('normalizes plus signs, words, and camel case to the same streaming services', () => {
+		const disneyNames = ['Disney+', 'Disney +', 'Disney Plus', 'DisneyPlus', 'Ｄｉｓｎｅｙ＋'];
+		const paramountNames = ['Paramount+', 'Paramount +', 'Paramount Plus', 'ParamountPlus', 'Ｐａｒａｍｏｕｎｔ＋'];
+
+		expect(api.splitServiceWords('Disney+')).toEqual(['disney', 'plus']);
+		expect(new Set(disneyNames.map((name) => api.resolveServiceDomain(name)))).toEqual(new Set(['disneyplus.com']));
+		expect(new Set(paramountNames.map((name) => api.resolveServiceDomain(name)))).toEqual(new Set(['paramountplus.com']));
+		expect(api.resolveServiceDomain('Disney')).toBeNull();
+		expect(api.resolveServiceDomain('Paramount')).toBeNull();
+		expect(api.resolveServiceDomain('C++')).toBeNull();
+	});
+
 	it('merges services that share a configured account ecosystem', () => {
 		const googleNames = ['Google', 'Gmail', 'YouTube', 'GCP', 'Firebase', 'Google Docs'];
 		const microsoftNames = ['Microsoft', 'Azure', 'Outlook', 'OneDrive', 'Teams', 'Office 365'];
@@ -57,6 +69,7 @@ describe('service identity resolution', () => {
 
 	it('recognizes configured services written as hostnames or URLs', () => {
 		const googleKey = api.resolveServiceIdentity('Google').key;
+		const githubKey = api.resolveServiceIdentity('GitHub').key;
 
 		expect(api.resolveServiceIdentity('drive.google.com').key).toBe(googleKey);
 		expect(api.resolveServiceIdentity('accounts.google.com').key).toBe(googleKey);
@@ -64,8 +77,64 @@ describe('service identity resolution', () => {
 		expect(api.resolveServiceIdentity('https://accounts.google.com/signin?continue=%2F').key).toBe(googleKey);
 		expect(api.resolveServiceIdentity('//drive.google.com/path').key).toBe(googleKey);
 		expect(api.resolveServiceIdentity('https://accounts.google.com./signin').key).toBe(googleKey);
+		expect(api.resolveServiceIdentity('foo.github.com').key).toBe(githubKey);
 		expect(api.resolveServiceDomain('unknown.example')).toBeNull();
 		expect(api.resolveServiceDomain('https://google.com.evil.example/signin')).toBeNull();
+	});
+
+	it('rejects bare email addresses without brand fallback', () => {
+		expect(api.resolveServiceDomain('alice@gmail.com')).toBeNull();
+		expect(api.resolveServiceDomain('Gmail@example.com')).toBeNull();
+		expect(api.resolveServiceDomain('Gmail@example.com:invalid')).toBeNull();
+		expect(api.resolveServiceIdentity('alice@gmail.com').key).toBe('name:alice gmail com');
+	});
+
+	it.each([
+		'GitHub@evil.example/signin',
+		'Gmail@example.com/signin',
+		'Gmail@example.com\\signin',
+		'github.com@evil.example/path',
+		'Google:secret@evil.example/path',
+		'Gmail@example.com:invalid/signin',
+		'Gmail@%/signin',
+		'Gmail@bad host/signin',
+		'Gmail@/signin',
+		'Git@Hub/',
+		'//Gmail@example.com/signin',
+		'https://alice@gmail.com/signin',
+		'https://gmail:secret@google.com/signin',
+	])('rejects URL userinfo before exact or fuzzy brand matching: %s', (name) => {
+		expect(api.resolveServiceDomain(name)).toBeNull();
+		expect(api.resolveServiceIdentity(name).key.startsWith('name:')).toBe(true);
+	});
+
+	it('allows @ in URL paths and queries with or without a scheme', () => {
+		expect(api.resolveServiceDomain('https://accounts.google.com/@alice')).toBe('accounts.google.com');
+		expect(api.resolveServiceDomain('https://accounts.google.com/signin?email=alice@gmail.com')).toBe('accounts.google.com');
+		expect(api.resolveServiceDomain('accounts.google.com/@alice')).toBe('accounts.google.com');
+		expect(api.resolveServiceDomain('accounts.google.com\\@alice')).toBe('accounts.google.com');
+		expect(api.resolveServiceDomain('accounts.google.com?email=alice@gmail.com')).toBe('accounts.google.com');
+		expect(api.resolveServiceDomain('//accounts.google.com/signin?email=alice@gmail.com')).toBe('accounts.google.com');
+	});
+
+	it('falls back to fuzzy labels after rejecting a syntactically valid unknown hostname', () => {
+		expect(api.resolveServiceDomain('GitHub.comEnterprise')).toBe('github.com');
+		expect(api.resolveServiceDomain('Battle.NetAccount')).toBe('blizzard.com');
+		expect(api.resolveServiceDomain('Unknown.example')).toBeNull();
+		expect(api.resolveServiceDomain('github.com.evil.example')).toBeNull();
+		expect(api.resolveServiceDomain('https://github.com.evil.example/signin')).toBeNull();
+	});
+
+	it('honors explicit family aliases before folding into a generic parent domain', () => {
+		const wechatKey = api.resolveServiceIdentity('WeChat').key;
+		const wechatWorkKey = api.resolveServiceIdentity('WeChat Work').key;
+		const nestedWeChatWorkKey = api.resolveServiceIdentity('tenant.work.weixin.qq.com').key;
+		const qqKey = api.resolveServiceIdentity('QQ').key;
+
+		expect(wechatWorkKey).toBe('domain:wecom.cn');
+		expect(nestedWeChatWorkKey).toBe(wechatWorkKey);
+		expect(wechatWorkKey).not.toBe(wechatKey);
+		expect(wechatWorkKey).not.toBe(qqKey);
 	});
 
 	it('uses an unambiguous normalized exact-name index for every configured service', () => {
@@ -91,6 +160,13 @@ describe('service identity resolution', () => {
 
 	it('recognizes configured brands with camel-cased or descriptive suffixes', () => {
 		expect(api.resolveServiceDomain('GitHub Enterprise')).toBe('github.com');
+		expect(api.resolveServiceDomain('GitHub.Enterprise')).toBe('github.com');
+		expect(api.resolveServiceDomain('github.enterprise')).toBe('github.com');
+		expect(api.resolveServiceDomain('GitHub.enterprise')).toBe('github.com');
+		expect(api.resolveServiceDomain('github.Enterprise')).toBe('github.com');
+		expect(api.resolveServiceDomain('GitHubEnterprise')).toBe('github.com');
+		expect(api.resolveServiceDomain('GitHub.Evil')).toBeNull();
+		expect(api.resolveServiceDomain('github.com.evil.example')).toBeNull();
 		expect(api.resolveServiceDomain('YouTube Premium')).toBe('youtube.com');
 		expect(api.resolveServiceDomain('OneDrive Business')).toBe('onedrive.live.com');
 		expect(api.resolveServiceDomain('ChatGPT Team')).toBe('openai.com');
@@ -175,6 +251,32 @@ describe('automatic service grouping', () => {
 		expect(githubGroup.name).toBe('GitHub');
 	});
 
+	it('preserves a repeated service name while mixed family services use the family name', () => {
+		const gmailSecrets = [secret('gmail-one', 'Gmail'), secret('gmail-two', 'Gmail')];
+		const outlookSecrets = [secret('outlook-one', 'Outlook'), secret('outlook-two', 'Outlook')];
+		const mixedGoogleSecrets = [secret('gmail', 'Gmail'), secret('youtube', 'YouTube')];
+		const mixedMicrosoftSecrets = [secret('outlook', 'Outlook'), secret('teams', 'Teams')];
+
+		expect(api.groupSecretsByServiceFamily(gmailSecrets, gmailSecrets)[0].name).toBe('Gmail');
+		expect(api.groupSecretsByServiceFamily(outlookSecrets, outlookSecrets)[0].name).toBe('Outlook');
+		expect(api.groupSecretsByServiceFamily(mixedGoogleSecrets, mixedGoogleSecrets)[0].name).toBe('Google');
+		expect(api.groupSecretsByServiceFamily(mixedMicrosoftSecrets, mixedMicrosoftSecrets)[0].name).toBe('Microsoft');
+	});
+
+	it('groups WeChat Work separately from personal WeChat and QQ', () => {
+		const mixedSecrets = [
+			secret('wechat-work', 'WeChat Work'),
+			secret('wechat-work-host', 'tenant.work.weixin.qq.com'),
+			secret('wechat', 'WeChat'),
+			secret('qq', 'QQ'),
+		];
+		const groups = api.groupSecretsByServiceFamily(mixedSecrets, mixedSecrets);
+
+		expect(groups.map((group) => group.name)).toEqual(['WeChat Work', '其他服务']);
+		expect(groups[0].items.map((item) => item.id)).toEqual(['wechat-work', 'wechat-work-host']);
+		expect(groups[1].items.map((item) => item.id)).toEqual(['wechat', 'qq']);
+	});
+
 	it('reuses full-list metadata and invalidates it after in-place name or list changes', () => {
 		const mutableSecrets = [secret('one', 'Acme Service'), secret('two', 'Acme.Service')];
 		const initialMetadata = api.getServiceFamilyMetadata(mutableSecrets);
@@ -189,6 +291,17 @@ describe('automatic service grouping', () => {
 		const appendedMetadata = api.getServiceFamilyMetadata(mutableSecrets);
 		expect(appendedMetadata).not.toBe(renamedMetadata);
 		expect(api.groupSecretsByServiceFamily(mutableSecrets, mutableSecrets).map((group) => group.name)).toEqual(['Google', '其他服务']);
+	});
+
+	it('invalidates cached identities when an item is replaced with the same service name', () => {
+		const mutableSecrets = [secret('gmail', 'Gmail'), secret('youtube', 'YouTube')];
+		const initialMetadata = api.getServiceFamilyMetadata(mutableSecrets);
+
+		mutableSecrets[0] = { ...mutableSecrets[0], account: 'edited@example.com' };
+		const replacedMetadata = api.getServiceFamilyMetadata(mutableSecrets);
+
+		expect(replacedMetadata).not.toBe(initialMetadata);
+		expect(replacedMetadata.identityBySecret.get(mutableSecrets[0]).key).toBe('domain:google.com');
 	});
 
 	it('keeps repeated 1000-entry grouping on the cached metadata path', () => {

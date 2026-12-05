@@ -32,6 +32,7 @@ export function getStateCode() {
     let debugMode = false;
     let currentSearchQuery = '';
     let filteredSecrets = [];
+    let secretLoadGeneration = 0;
     let secretRenderGeneration = 0;
     let secretSessionGeneration = 0;
     let secretReadsBlocked = false;

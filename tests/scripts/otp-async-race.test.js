@@ -25,7 +25,18 @@ async function flushMicrotasks() {
 	}
 }
 
-function createHarness({ nowMs = SERVER_BASE_MS, secretOverrides = {}, reducedMotion = false, storedAnimationMode = null } = {}) {
+function createHarness({
+	nowMs = SERVER_BASE_MS,
+	secretOverrides = {},
+	reducedMotion = false,
+	storedAnimationMode = null,
+	documentHidden = false,
+	currentRect = { left: 20, top: 32, width: 220, height: 46 },
+	nextRect = { left: 260, top: 40, width: 70, height: 24 },
+	viewportWidth = 1024,
+	viewportHeight = 768,
+	additionalSecretOverrides = [],
+} = {}) {
 	const state = {
 		localEpochMs: nowMs,
 		monotonicMs: 0,
@@ -38,11 +49,26 @@ function createHarness({ nowMs = SERVER_BASE_MS, secretOverrides = {}, reducedMo
 		type: 'TOTP',
 		...secretOverrides,
 	};
+	const secrets = [
+		secret,
+		...additionalSecretOverrides.map((overrides, index) => ({
+			id: `race-${index + 2}`,
+			name: `Race test ${index + 2}`,
+			secret: `KRSXG5DSNFXGOID${index}`,
+			period: 30,
+			type: 'TOTP',
+			...overrides,
+		})),
+	];
+	const domEvents = [];
 
-	function createClassList() {
+	function createClassList(label) {
 		const classes = new Set();
 		return {
-			add: vi.fn((...names) => names.forEach((name) => classes.add(name))),
+			add: vi.fn((...names) => {
+				domEvents.push({ label, names, type: 'class-add' });
+				names.forEach((name) => classes.add(name));
+			}),
 			remove: vi.fn((...names) => names.forEach((name) => classes.delete(name))),
 			toggle: vi.fn((name, force) => {
 				const shouldHave = force === undefined ? !classes.has(name) : force;
@@ -58,7 +84,14 @@ function createHarness({ nowMs = SERVER_BASE_MS, secretOverrides = {}, reducedMo
 		};
 	}
 
-	function createElement(textContent, rect = null) {
+	function createElement(textContent, rect = null, label = 'element') {
+		const normalizedRect = rect
+			? {
+					...rect,
+					right: rect.right ?? rect.left + rect.width,
+					bottom: rect.bottom ?? rect.top + rect.height,
+				}
+			: null;
 		const parentElement = { offsetWidth: 0 };
 		const attributes = new Map();
 		const style = {
@@ -69,13 +102,18 @@ function createHarness({ nowMs = SERVER_BASE_MS, secretOverrides = {}, reducedMo
 		const element = {
 			textContent,
 			className: '',
-			classList: createClassList(),
+			classList: createClassList(label),
+			isConnected: true,
 			parentElement,
 			parentNode: parentElement,
 			style,
 			setAttribute: vi.fn((name, value) => attributes.set(name, String(value))),
 			getAttribute: vi.fn((name) => attributes.get(name) ?? null),
-			getBoundingClientRect: vi.fn(() => rect),
+			getBoundingClientRect: vi.fn(() => {
+				domEvents.push({ label, type: 'rect-read' });
+				return normalizedRect;
+			}),
+			getClientRects: vi.fn(() => (normalizedRect ? [normalizedRect] : [])),
 			remove: vi.fn(() => {
 				if (element.parentNode && typeof element.parentNode.removeChild === 'function') {
 					element.parentNode.removeChild(element);
@@ -85,24 +123,25 @@ function createHarness({ nowMs = SERVER_BASE_MS, secretOverrides = {}, reducedMo
 		return element;
 	}
 
-	const currentRect = { left: 20, top: 32, width: 220, height: 46 };
-	const nextRect = { left: 260, top: 40, width: 70, height: 24 };
-
-	const elements = {
-		'next-otp-race': createElement('next-initial', nextRect),
-		'otp-race': createElement('current-initial', currentRect),
-	};
+	const elements = {};
+	secrets.forEach(({ id }) => {
+		elements[`next-otp-${id}`] = createElement('next-initial', nextRect, `next-otp-${id}`);
+		elements[`otp-${id}`] = createElement('current-initial', currentRect, `otp-${id}`);
+	});
 	const createdElements = [];
 	const body = {
 		children: [],
 		appendChild: vi.fn((element) => {
+			domEvents.push({ label: element.tagName ?? 'element', type: 'append' });
 			element.parentNode = body;
 			body.children.push(element);
 			return element;
 		}),
 		removeChild: vi.fn((element) => {
 			const index = body.children.indexOf(element);
-			if (index >= 0) body.children.splice(index, 1);
+			if (index >= 0) {
+				body.children.splice(index, 1);
+			}
 			element.parentNode = null;
 			return element;
 		}),
@@ -117,6 +156,16 @@ function createHarness({ nowMs = SERVER_BASE_MS, secretOverrides = {}, reducedMo
 	const clearTimeout = vi.fn((id) => {
 		timeoutCallbacks.delete(id);
 	});
+	const animationFrameCallbacks = new Map();
+	let nextAnimationFrameId = 0;
+	const requestAnimationFrame = vi.fn((callback) => {
+		const id = ++nextAnimationFrameId;
+		animationFrameCallbacks.set(id, callback);
+		return id;
+	});
+	const cancelAnimationFrame = vi.fn((id) => {
+		animationFrameCallbacks.delete(id);
+	});
 
 	function FakeDate(...args) {
 		return new Date(...(args.length > 0 ? args : [FakeDate.now()]));
@@ -130,12 +179,21 @@ function createHarness({ nowMs = SERVER_BASE_MS, secretOverrides = {}, reducedMo
 	};
 	const documentEventListeners = new Map();
 	const document = {
-		hidden: false,
+		hidden: documentHidden,
+		visibilityState: documentHidden ? 'hidden' : 'visible',
+		documentElement: {
+			clientHeight: viewportHeight,
+			clientWidth: viewportWidth,
+		},
 		body,
-		addEventListener: vi.fn(),
+		addEventListener: vi.fn((type, listener) => {
+			const listeners = documentEventListeners.get(type) ?? new Set();
+			listeners.add(listener);
+			documentEventListeners.set(type, listeners);
+		}),
 		getElementById: vi.fn((id) => elements[id] ?? null),
 		createElement: vi.fn((tagName) => {
-			const element = createElement('', null);
+			const element = createElement('', null, `created-${createdElements.length}`);
 			element.tagName = String(tagName).toUpperCase();
 			createdElements.push(element);
 			return element;
@@ -155,7 +213,10 @@ function createHarness({ nowMs = SERVER_BASE_MS, secretOverrides = {}, reducedMo
 		addEventListener: vi.fn(),
 		cancelAnimationFrame,
 		crypto: globalThis.crypto,
+		innerHeight: viewportHeight,
+		innerWidth: viewportWidth,
 		matchMedia: vi.fn(() => ({ matches: reducedMotion })),
+		requestAnimationFrame,
 		setInterval: vi.fn(),
 	};
 
@@ -186,6 +247,7 @@ function createHarness({ nowMs = SERVER_BASE_MS, secretOverrides = {}, reducedMo
 			otpPresentation,
 			otpCalculator,
 			getOTPAnimationMode,
+			isNextOTPTransitionActive,
 			setOTPAnimationMode,
 			updateOTP
 		};`,
@@ -229,16 +291,43 @@ function createHarness({ nowMs = SERVER_BASE_MS, secretOverrides = {}, reducedMo
 		}
 	}
 
+	async function flushAnimationFrames() {
+		for (let frame = 0; frame < 10 && animationFrameCallbacks.size > 0; frame += 1) {
+			const callbacks = [...animationFrameCallbacks.entries()];
+			for (const [id, callback] of callbacks) {
+				if (!animationFrameCallbacks.has(id)) {
+					continue;
+				}
+				animationFrameCallbacks.delete(id);
+				callback(state.monotonicMs);
+			}
+			await flushMicrotasks();
+		}
+	}
+
+	async function dispatchDocumentEvent(type) {
+		for (const listener of documentEventListeners.get(type) ?? []) {
+			listener({ type });
+			await flushMicrotasks();
+		}
+	}
+
 	return {
 		accountStore,
 		api,
+		animationFrameCallbacks,
 		body,
+		cancelAnimationFrame,
 		clearTimeout,
 		createdElements,
 		document,
+		dispatchDocumentEvent,
+		domEvents,
 		elements,
 		generationCalls,
+		flushAnimationFrames,
 		localStorage,
+		requestAnimationFrame,
 		runTimeouts,
 		setTimeout,
 		state,
@@ -255,13 +344,14 @@ async function resolveGenerationPair(harness, currentToken, nextToken, startInde
 
 async function advanceOneWindow(harness) {
 	const initialUpdate = harness.api.updateOTP('race');
-	await resolveGenerationPair(harness, 'current-0', 'promoted-current');
+	await resolveGenerationPair(harness, INITIAL_TOKEN, PROMOTED_TOKEN);
 	await initialUpdate;
 
 	harness.state.monotonicMs += 30_000;
 	const promotedUpdate = harness.api.updateOTP('race');
-	await resolveGenerationPair(harness, 'promoted-current', 'next-1', 2);
+	await resolveGenerationPair(harness, PROMOTED_TOKEN, NEXT_TOKEN, 2);
 	await promotedUpdate;
+	await harness.flushAnimationFrames();
 }
 
 function getAnimationAdds(harness, elementId) {
@@ -392,8 +482,9 @@ describe('OTP asynchronous result races', () => {
 
 			const currentElement = harness.elements['otp-race'];
 			const nextElement = harness.elements['next-otp-race'];
-			expect(currentElement.textContent).toBe('promoted-current');
-			expect(nextElement.textContent).toBe('next-1');
+			expect(harness.api.isNextOTPTransitionActive('race')).toBe(true);
+			expect(currentElement.textContent).toBe(PROMOTED_TOKEN);
+			expect(nextElement.textContent).toBe(NEXT_TOKEN);
 			expect(currentElement.textContent).not.toBe(nextElement.textContent);
 			expect(getAnimationAdds(harness, 'otp-race')).toEqual([currentClass]);
 			expect(getAnimationAdds(harness, 'next-otp-race')).toEqual([nextClass]);
@@ -427,7 +518,7 @@ describe('OTP asynchronous result races', () => {
 				expect(flyer.style['--otp-fly-start-scale']).toBeUndefined();
 			}
 
-			// A refresh in the same window must not replay the handoff.
+			// A refresh with the same window and tokens must not replay or interrupt the handoff.
 			await harness.api.updateOTP('race');
 			expect(getAnimationAdds(harness, 'otp-race')).toEqual([currentClass]);
 			expect(getAnimationAdds(harness, 'next-otp-race')).toEqual([nextClass]);
@@ -435,6 +526,7 @@ describe('OTP asynchronous result races', () => {
 			expect(harness.body.children).toHaveLength(1);
 
 			await harness.runTimeouts();
+			expect(harness.api.isNextOTPTransitionActive('race')).toBe(false);
 			expect(currentElement.classList.contains(currentClass)).toBe(false);
 			expect(nextElement.classList.contains(nextClass)).toBe(false);
 			expect(currentElement.classList.remove).toHaveBeenCalledWith(currentClass);
@@ -476,6 +568,7 @@ describe('OTP asynchronous result races', () => {
 
 		expect(harness.api.setOTPAnimationMode('none')).toBe('none');
 
+		expect(harness.api.isNextOTPTransitionActive('race')).toBe(false);
 		expect(harness.elements['otp-race'].classList.contains('otp-promote-current')).toBe(false);
 		expect(harness.elements['next-otp-race'].classList.contains('otp-promote-next')).toBe(false);
 		expect(harness.clearTimeout).toHaveBeenCalledTimes(1);
@@ -510,22 +603,206 @@ describe('OTP asynchronous result races', () => {
 	it('keeps the code update safe and skips the traveler when reduced motion is preferred', async () => {
 		const harness = createHarness({ reducedMotion: true, storedAnimationMode: 'flow' });
 		const initialUpdate = harness.api.updateOTP('race');
-		await resolveGenerationPair(harness, 'current-0', 'promoted-current');
+		await resolveGenerationPair(harness, INITIAL_TOKEN, PROMOTED_TOKEN);
 		await initialUpdate;
 
 		harness.state.monotonicMs += 30_000;
 		const promotedUpdate = harness.api.updateOTP('race');
-		await resolveGenerationPair(harness, 'promoted-current', 'next-1', 2);
-		await expect(promotedUpdate).resolves.toBeUndefined();
+		await resolveGenerationPair(harness, PROMOTED_TOKEN, NEXT_TOKEN, 2);
+		await expect(promotedUpdate).resolves.toMatchObject({ status: 'committed' });
+		await harness.flushAnimationFrames();
 
-		expect(harness.elements['otp-race'].textContent).toBe('promoted-current');
-		expect(harness.elements['next-otp-race'].textContent).toBe('next-1');
+		expect(harness.elements['otp-race'].textContent).toBe(PROMOTED_TOKEN);
+		expect(harness.elements['next-otp-race'].textContent).toBe(NEXT_TOKEN);
 		expect(getAnimationAdds(harness, 'otp-race')).toEqual([]);
 		expect(getAnimationAdds(harness, 'next-otp-race')).toEqual([]);
 		expect(harness.setTimeout).not.toHaveBeenCalled();
 		expect(harness.document.createElement).not.toHaveBeenCalled();
 		expect(harness.body.children).toHaveLength(0);
 		expect(harness.window.matchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)');
+	});
+
+	it('does not treat eight-digit fallback placeholders as a successful promotion', async () => {
+		const harness = createHarness({
+			secretOverrides: { digits: 8 },
+			storedAnimationMode: 'flow',
+		});
+		const firstUpdate = harness.api.updateOTP('race');
+		await resolveGenerationPair(harness, '--------', '--------');
+		await firstUpdate;
+
+		harness.state.monotonicMs += 30_000;
+		const fallbackUpdate = harness.api.updateOTP('race');
+		await resolveGenerationPair(harness, '--------', '--------', 2);
+		await fallbackUpdate;
+
+		expect(harness.elements['otp-race'].textContent).toBe('--------');
+		expect(harness.elements['next-otp-race'].textContent).toBe('--------');
+		expect(getAnimationAdds(harness, 'otp-race')).toEqual([]);
+		expect(getAnimationAdds(harness, 'next-otp-race')).toEqual([]);
+		expect(harness.setTimeout).not.toHaveBeenCalled();
+		expect(harness.document.createElement).not.toHaveBeenCalled();
+		expect(harness.body.children).toHaveLength(0);
+	});
+
+	it('cleans up an active animation when the document becomes hidden', async () => {
+		const harness = createHarness({ storedAnimationMode: 'flow' });
+		await advanceOneWindow(harness);
+
+		const flyer = harness.body.children[0];
+		expect(harness.elements['otp-race'].classList.contains('otp-promote-current')).toBe(true);
+		expect(harness.timeoutCallbacks.size).toBe(1);
+
+		harness.document.hidden = true;
+		harness.document.visibilityState = 'hidden';
+		await harness.dispatchDocumentEvent('visibilitychange');
+
+		expect(harness.api.isNextOTPTransitionActive('race')).toBe(false);
+		expect(harness.elements['otp-race'].classList.contains('otp-promote-current')).toBe(false);
+		expect(harness.elements['next-otp-race'].classList.contains('otp-promote-next')).toBe(false);
+		expect(harness.clearTimeout).toHaveBeenCalledTimes(1);
+		expect(harness.timeoutCallbacks.size).toBe(0);
+		expect(flyer.remove).toHaveBeenCalledTimes(1);
+		expect(harness.body.children).toHaveLength(0);
+	});
+
+	it('clears transition state when the promotion flyer cannot be created', async () => {
+		const harness = createHarness({ storedAnimationMode: 'flow' });
+		const initialUpdate = harness.api.updateOTP('race');
+		await resolveGenerationPair(harness, INITIAL_TOKEN, PROMOTED_TOKEN);
+		await initialUpdate;
+
+		harness.document.createElement.mockImplementationOnce(() => {
+			throw new Error('simulated flyer creation failure');
+		});
+		harness.state.monotonicMs += 30_000;
+		const promotedUpdate = harness.api.updateOTP('race');
+		await resolveGenerationPair(harness, PROMOTED_TOKEN, NEXT_TOKEN, 2);
+		await promotedUpdate;
+		await harness.flushAnimationFrames();
+
+		expect(harness.api.isNextOTPTransitionActive('race')).toBe(false);
+		expect(harness.body.children).toHaveLength(0);
+		expect(harness.timeoutCallbacks.size).toBe(0);
+	});
+
+	it('does not queue a promotion when the document becomes hidden during OTP calculation', async () => {
+		const harness = createHarness({ storedAnimationMode: 'flow' });
+		const initialUpdate = harness.api.updateOTP('race');
+		await resolveGenerationPair(harness, INITIAL_TOKEN, PROMOTED_TOKEN);
+		await initialUpdate;
+
+		harness.state.monotonicMs += 30_000;
+		const promotedUpdate = harness.api.updateOTP('race');
+		harness.document.hidden = true;
+		harness.document.visibilityState = 'hidden';
+		await harness.dispatchDocumentEvent('visibilitychange');
+		await resolveGenerationPair(harness, PROMOTED_TOKEN, NEXT_TOKEN, 2);
+		await promotedUpdate;
+
+		expect(harness.elements['otp-race'].textContent).toBe(PROMOTED_TOKEN);
+		expect(harness.elements['next-otp-race'].textContent).toBe(NEXT_TOKEN);
+		expect(harness.requestAnimationFrame).not.toHaveBeenCalled();
+		expect(harness.document.createElement).not.toHaveBeenCalled();
+		expect(harness.setTimeout).not.toHaveBeenCalled();
+		expect(harness.body.children).toHaveLength(0);
+	});
+
+	it.each([
+		['the document is hidden', { documentHidden: true }, 0],
+		[
+			'the OTP card is outside the viewport',
+			{
+				currentRect: { left: 1200, top: 32, width: 220, height: 46 },
+				nextRect: { left: 1440, top: 40, width: 70, height: 24 },
+			},
+			1,
+		],
+	])('does not create promotion effects when %s', async (_label, visibilityOverrides, scheduledFrames) => {
+		const harness = createHarness({ storedAnimationMode: 'flow', ...visibilityOverrides });
+		await advanceOneWindow(harness);
+
+		expect(harness.elements['otp-race'].textContent).toBe(PROMOTED_TOKEN);
+		expect(harness.elements['next-otp-race'].textContent).toBe(NEXT_TOKEN);
+		expect(getAnimationAdds(harness, 'otp-race')).toEqual([]);
+		expect(getAnimationAdds(harness, 'next-otp-race')).toEqual([]);
+		expect(harness.setTimeout).not.toHaveBeenCalled();
+		expect(harness.document.createElement).not.toHaveBeenCalled();
+		expect(harness.requestAnimationFrame).toHaveBeenCalledTimes(scheduledFrames);
+		expect(harness.body.children).toHaveLength(0);
+	});
+
+	it('batches simultaneous promotion candidates into one animation frame', async () => {
+		const harness = createHarness({
+			additionalSecretOverrides: [{ id: 'second', name: 'Second race', secret: 'MZXW6YTBOI======' }],
+			storedAnimationMode: 'flow',
+		});
+		const initialUpdates = [harness.api.updateOTP('race'), harness.api.updateOTP('second')];
+		harness.generationCalls[0].resolve(INITIAL_TOKEN);
+		harness.generationCalls[1].resolve(PROMOTED_TOKEN);
+		harness.generationCalls[2].resolve('444444');
+		harness.generationCalls[3].resolve('555555');
+		await Promise.all(initialUpdates);
+
+		harness.state.monotonicMs += 30_000;
+		const promotedUpdates = [harness.api.updateOTP('race'), harness.api.updateOTP('second')];
+		harness.generationCalls[4].resolve(PROMOTED_TOKEN);
+		harness.generationCalls[5].resolve(NEXT_TOKEN);
+		harness.generationCalls[6].resolve('555555');
+		harness.generationCalls[7].resolve('666666');
+		await Promise.all(promotedUpdates);
+
+		expect(harness.requestAnimationFrame).toHaveBeenCalledTimes(1);
+		expect(harness.animationFrameCallbacks.size).toBe(1);
+		expect(harness.document.createElement).not.toHaveBeenCalled();
+		expect(getAnimationAdds(harness, 'otp-race')).toEqual([]);
+		expect(getAnimationAdds(harness, 'otp-second')).toEqual([]);
+
+		harness.domEvents.length = 0;
+		await harness.flushAnimationFrames();
+
+		expect(harness.requestAnimationFrame).toHaveBeenCalledTimes(1);
+		expect(harness.animationFrameCallbacks.size).toBe(0);
+		expect(harness.body.children).toHaveLength(2);
+		expect(harness.setTimeout).toHaveBeenCalledTimes(2);
+		expect(getAnimationAdds(harness, 'otp-race')).toEqual(['otp-promote-current']);
+		expect(getAnimationAdds(harness, 'otp-second')).toEqual(['otp-promote-current']);
+		const firstWriteIndex = harness.domEvents.findIndex(({ type }) => type === 'append' || type === 'class-add');
+		const lastReadIndex = harness.domEvents.findLastIndex(({ type }) => type === 'rect-read');
+		expect(lastReadIndex).toBeGreaterThanOrEqual(3);
+		expect(firstWriteIndex).toBeGreaterThan(lastReadIndex);
+
+		await harness.runTimeouts();
+		expect(harness.body.children).toHaveLength(0);
+	});
+
+	it('cancels a queued promotion when a later refresh skips multiple windows', async () => {
+		const harness = createHarness({ storedAnimationMode: 'flow' });
+		const initialUpdate = harness.api.updateOTP('race');
+		await resolveGenerationPair(harness, INITIAL_TOKEN, PROMOTED_TOKEN);
+		await initialUpdate;
+
+		harness.state.monotonicMs += 30_000;
+		const promotedUpdate = harness.api.updateOTP('race');
+		await resolveGenerationPair(harness, PROMOTED_TOKEN, NEXT_TOKEN, 2);
+		await promotedUpdate;
+		expect(harness.requestAnimationFrame).toHaveBeenCalledTimes(1);
+		expect(harness.document.createElement).not.toHaveBeenCalled();
+
+		harness.state.monotonicMs += 60_000;
+		const skippedUpdate = harness.api.updateOTP('race');
+		await resolveGenerationPair(harness, '444444', '555555', 4);
+		await skippedUpdate;
+		await harness.flushAnimationFrames();
+
+		expect(harness.elements['otp-race'].textContent).toBe('444444');
+		expect(harness.elements['next-otp-race'].textContent).toBe('555555');
+		expect(getAnimationAdds(harness, 'otp-race')).toEqual([]);
+		expect(getAnimationAdds(harness, 'next-otp-race')).toEqual([]);
+		expect(harness.document.createElement).not.toHaveBeenCalled();
+		expect(harness.setTimeout).not.toHaveBeenCalled();
+		expect(harness.animationFrameCallbacks.size).toBe(0);
+		expect(harness.body.children).toHaveLength(0);
 	});
 
 	it('does not animate when the result skips more than one time window', async () => {
@@ -548,10 +825,62 @@ describe('OTP asynchronous result races', () => {
 		expect(harness.body.children).toHaveLength(0);
 	});
 
+	it('cleans up an active animation when a refresh skips multiple time windows', async () => {
+		const harness = createHarness({ storedAnimationMode: 'flow' });
+		await advanceOneWindow(harness);
+
+		const currentElement = harness.elements['otp-race'];
+		const nextElement = harness.elements['next-otp-race'];
+		const flyer = harness.body.children[0];
+		expect(currentElement.classList.contains('otp-promote-current')).toBe(true);
+		expect(nextElement.classList.contains('otp-promote-next')).toBe(true);
+		expect(harness.timeoutCallbacks.size).toBe(1);
+		expect(flyer).toBeDefined();
+
+		harness.state.monotonicMs += 60_000;
+		const skippedUpdate = harness.api.updateOTP('race');
+		await resolveGenerationPair(harness, '444444', '555555', 4);
+		await skippedUpdate;
+
+		expect(currentElement.textContent).toBe('444444');
+		expect(nextElement.textContent).toBe('555555');
+		expect(currentElement.classList.contains('otp-promote-current')).toBe(false);
+		expect(nextElement.classList.contains('otp-promote-next')).toBe(false);
+		expect(harness.clearTimeout).toHaveBeenCalledTimes(1);
+		expect(harness.timeoutCallbacks.size).toBe(0);
+		expect(flyer.remove).toHaveBeenCalledTimes(1);
+		expect(harness.body.children).toHaveLength(0);
+	});
+
+	it('cleans up an active animation when same-window tokens are replaced', async () => {
+		const harness = createHarness({ storedAnimationMode: 'flow' });
+		await advanceOneWindow(harness);
+
+		const currentElement = harness.elements['otp-race'];
+		const nextElement = harness.elements['next-otp-race'];
+		const flyer = harness.body.children[0];
+		expect(currentElement.classList.contains('otp-promote-current')).toBe(true);
+		expect(harness.timeoutCallbacks.size).toBe(1);
+
+		harness.api.otpCalculator.cache.clear();
+		const replacementUpdate = harness.api.updateOTP('race');
+		await resolveGenerationPair(harness, '777777', '888888', 4);
+		await replacementUpdate;
+
+		expect(currentElement.textContent).toBe('777777');
+		expect(nextElement.textContent).toBe('888888');
+		expect(currentElement.classList.contains('otp-promote-current')).toBe(false);
+		expect(nextElement.classList.contains('otp-promote-next')).toBe(false);
+		expect(harness.clearTimeout).toHaveBeenCalledTimes(1);
+		expect(harness.timeoutCallbacks.size).toBe(0);
+		expect(flyer.remove).toHaveBeenCalledTimes(1);
+		expect(harness.body.children).toHaveLength(0);
+	});
+
 	it('ignores an obsolete asynchronous window result without replaying the animation', async () => {
 		const harness = createHarness({ storedAnimationMode: 'flow' });
 		const initialUpdate = harness.api.updateOTP('race');
-		await resolveGenerationPair(harness, 'current-0', 'promoted-current');
+		await resolveGenerationPair(harness, INITIAL_TOKEN, PROMOTED_TOKEN);
 		await initialUpdate;
 
 		harness.state.monotonicMs += 30_000;
@@ -560,16 +889,17 @@ describe('OTP asynchronous result races', () => {
 		const freshUpdate = harness.api.updateOTP('race');
 		expect(harness.generationCalls).toHaveLength(6);
 
-		await resolveGenerationPair(harness, 'promoted-current', 'next-fresh', 4);
+		await resolveGenerationPair(harness, PROMOTED_TOKEN, NEXT_TOKEN, 4);
 		await freshUpdate;
+		await harness.flushAnimationFrames();
 		expect(getAnimationAdds(harness, 'otp-race')).toEqual(['otp-promote-current']);
 		expect(getAnimationAdds(harness, 'next-otp-race')).toEqual(['otp-promote-next']);
 
 		await resolveGenerationPair(harness, '123456', '234567', 2);
 		await staleUpdate;
 
-		expect(harness.elements['otp-race'].textContent).toBe('promoted-current');
-		expect(harness.elements['next-otp-race'].textContent).toBe('next-fresh');
+		expect(harness.elements['otp-race'].textContent).toBe(PROMOTED_TOKEN);
+		expect(harness.elements['next-otp-race'].textContent).toBe(NEXT_TOKEN);
 		expect(getAnimationAdds(harness, 'otp-race')).toEqual(['otp-promote-current']);
 		expect(getAnimationAdds(harness, 'next-otp-race')).toEqual(['otp-promote-next']);
 	});

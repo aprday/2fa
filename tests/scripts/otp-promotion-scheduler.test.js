@@ -22,16 +22,38 @@ async function flushMicrotasks() {
 	}
 }
 
-function createHarness(periods = [30, 30]) {
-	const state = { monotonicMs: 0 };
+function createHarness(periods = [30, 30], secretOverrides = [], { sharedSchedulerAvailable = true } = {}) {
+	const state = { monotonicMs: 0, wallClockAdjustmentMs: 0 };
 	const domEvents = [];
-	const secrets = periods.map((period, index) => ({
-		id: String.fromCharCode(97 + index),
-		name: 'Scheduler test ' + index,
-		secret: 'SECRET' + index,
-		period,
-		type: 'TOTP',
-	}));
+	const secretAccessStats = {
+		idReads: 0,
+		recordReads: 0,
+		reset() {
+			this.idReads = 0;
+			this.recordReads = 0;
+		},
+	};
+	const secrets = periods.map(
+		(period, index) =>
+			new Proxy(
+				{
+					id: String.fromCharCode(97 + index),
+					name: 'Scheduler test ' + index,
+					secret: 'SECRET' + index,
+					period,
+					type: 'TOTP',
+					...(secretOverrides[index] ?? {}),
+				},
+				{
+					get(target, property, receiver) {
+						if (property === 'id') {
+							secretAccessStats.idReads += 1;
+						}
+						return Reflect.get(target, property, receiver);
+					},
+				},
+			),
+	);
 	const elements = {};
 	const createdElements = [];
 	const timeoutCallbacks = new Map();
@@ -158,6 +180,9 @@ function createHarness(periods = [30, 30]) {
 	});
 	const clearTimeout = vi.fn((id) => timeoutCallbacks.delete(id));
 	const setInterval = vi.fn((callback, delay) => {
+		if (delay === 250 && !sharedSchedulerAvailable) {
+			throw new Error('simulated shared scheduler registration failure');
+		}
 		const id = ++intervalId;
 		intervalCallbacks.set(id, { callback, delay });
 		return id;
@@ -169,11 +194,31 @@ function createHarness(periods = [30, 30]) {
 		return id;
 	});
 	const cancelAnimationFrame = vi.fn((id) => frameCallbacks.delete(id));
+	const computedStyleValues = {
+		fontFamily: 'monospace',
+		fontSize: '16px',
+		fontWeight: '600',
+		fontVariantNumeric: 'tabular-nums',
+		letterSpacing: '2px',
+		lineHeight: '16px',
+		color: 'rgb(0, 0, 0)',
+	};
+	const getComputedStyle = vi.fn(
+		() =>
+			new Proxy(computedStyleValues, {
+				get(target, property) {
+					if (typeof property === 'string') {
+						domEvents.push({ type: 'style-read', label: property, at: state.monotonicMs });
+					}
+					return target[property];
+				},
+			}),
+	);
 
 	function FakeDate(...args) {
 		return new Date(...(args.length > 0 ? args : [FakeDate.now()]));
 	}
-	FakeDate.now = () => BASE_TIME_MS + state.monotonicMs;
+	FakeDate.now = () => BASE_TIME_MS + state.monotonicMs + state.wallClockAdjustmentMs;
 	FakeDate.UTC = Date.UTC;
 	FakeDate.parse = Date.parse;
 
@@ -214,6 +259,7 @@ function createHarness(periods = [30, 30]) {
 		'AbortController',
 		'requestAnimationFrame',
 		'cancelAnimationFrame',
+		'getComputedStyle',
 		'console',
 		'secrets',
 		'otpIntervals',
@@ -222,6 +268,7 @@ function createHarness(periods = [30, 30]) {
 			getOtpEngine,
 			otpPresentation,
 			otpCalculator,
+			refreshTOTPsAfterClockChange,
 			updateOTP,
 			startOTPInterval,
 			updateCountdown
@@ -242,6 +289,7 @@ function createHarness(periods = [30, 30]) {
 		AbortController,
 		requestAnimationFrame,
 		cancelAnimationFrame,
+		getComputedStyle,
 		quietConsole,
 		secrets,
 		{},
@@ -285,9 +333,18 @@ function createHarness(periods = [30, 30]) {
 		await flushMicrotasks();
 	}
 
+	async function dispatchDocumentEvent(type) {
+		for (const listener of documentListeners.get(type) ?? []) {
+			listener({ type });
+			await flushMicrotasks();
+		}
+	}
+
 	return {
 		accountStore,
 		api,
+		dispatchDocumentEvent,
+		document,
 		domEvents,
 		elements,
 		flushFrames,
@@ -297,6 +354,7 @@ function createHarness(periods = [30, 30]) {
 		rejectPair,
 		resolvePair,
 		runWindowScheduler,
+		secretAccessStats,
 		secrets,
 		state,
 		timeoutCallbacks,
@@ -332,6 +390,7 @@ describe('OTP promotion scheduling', () => {
 		await harness.runWindowScheduler();
 		expect(harness.generationCalls).toHaveLength(8);
 		await harness.resolvePair(4, '222222', '555555');
+		expect(harness.requestAnimationFrame).not.toHaveBeenCalled();
 		await harness.resolvePair(6, '444444', '666666');
 		await flushMicrotasks();
 
@@ -344,9 +403,174 @@ describe('OTP promotion scheduling', () => {
 		expect(animationAdds(harness, 'a')).toEqual(['otp-promote-current']);
 		expect(animationAdds(harness, 'b')).toEqual(['otp-promote-current']);
 		const firstWrite = harness.domEvents.findIndex((event) => event.type === 'append' || event.type === 'class-add');
-		const lastRead = harness.domEvents.reduce((lastIndex, event, index) => (event.type === 'rect-read' ? index : lastIndex), -1);
+		const lastRead = harness.domEvents.reduce(
+			(lastIndex, event, index) => (event.type === 'rect-read' || event.type === 'style-read' ? index : lastIndex),
+			-1,
+		);
 		expect(lastRead).toBeGreaterThanOrEqual(3);
 		expect(firstWrite).toBeGreaterThan(lastRead);
+	});
+
+	it('does not promote eight-digit fallback placeholders', async () => {
+		const harness = createHarness([30]);
+		harness.accountStore.replaceRecords(harness.accountStore.getRecords().map((record) => ({ ...record, digits: 8 })));
+
+		const initial = harness.api.updateOTP('a');
+		await harness.resolvePair(0, '--------', '--------');
+		await initial;
+
+		harness.state.monotonicMs += 30_000;
+		const failedPromotion = harness.api.updateOTP('a');
+		await harness.resolvePair(2, '--------', '--------');
+		await failedPromotion;
+
+		expect(harness.elements['otp-a'].textContent).toBe('--------');
+		expect(harness.elements['next-otp-a'].textContent).toBe('--------');
+		expect(harness.requestAnimationFrame).not.toHaveBeenCalled();
+		expect(animationAdds(harness, 'a')).toEqual([]);
+		expect(harness.timeoutCallbacks.size).toBe(0);
+	});
+
+	it('treats an eight-digit all-dash scheduler result as uncommitted', async () => {
+		const harness = createHarness([30]);
+		harness.accountStore.replaceRecords(harness.accountStore.getRecords().map((record) => ({ ...record, digits: 8 })));
+
+		const initial = harness.api.updateOTP('a');
+		await harness.resolvePair(0, '11111111', '22222222');
+		await initial;
+		harness.api.startOTPInterval('a');
+
+		harness.state.monotonicMs = 30_000;
+		await harness.runWindowScheduler();
+		await harness.resolvePair(2, '--------', '--------');
+		expect(harness.elements['otp-a'].textContent).toBe('--------');
+
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(4);
+		harness.state.monotonicMs += 1000;
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(6);
+		await harness.resolvePair(4, '22222222', '33333333');
+		expect(harness.elements['otp-a'].textContent).toBe('22222222');
+	});
+
+	it('refreshes uncommitted state on core resume without inspecting placeholder DOM', async () => {
+		const harness = createHarness([30]);
+		harness.accountStore.replaceRecords(harness.accountStore.getRecords().map((record) => ({ ...record, digits: 8 })));
+		harness.elements['otp-a'].textContent = '--------';
+
+		harness.api.getOtpEngine().resume('test');
+		expect(harness.generationCalls).toHaveLength(2);
+		await harness.resolvePair(0, '11111111', '22222222');
+		expect(harness.elements['otp-a'].textContent).toBe('11111111');
+	});
+
+	it('falls back by committed window when the shared scheduler is unavailable', async () => {
+		const harness = createHarness([30], [{ digits: 8 }], { sharedSchedulerAvailable: false });
+		const initial = harness.api.updateOTP('a');
+		await harness.resolvePair(0, '11111111', '22222222');
+		await initial;
+
+		harness.api.startOTPInterval('a', harness.secrets[0]);
+		const perCardInterval = [...harness.intervalCallbacks.values()].find(({ delay }) => delay === 1000);
+		expect(perCardInterval, 'per-card countdown interval was not registered').toBeDefined();
+		expect(harness.generationCalls).toHaveLength(2);
+
+		harness.state.monotonicMs = 29_999;
+		perCardInterval.callback();
+		await flushMicrotasks();
+		expect(harness.generationCalls).toHaveLength(2);
+
+		harness.state.monotonicMs = 30_000;
+		perCardInterval.callback();
+		await flushMicrotasks();
+		expect(harness.generationCalls).toHaveLength(4);
+		await harness.resolvePair(2, '22222222', '33333333');
+		expect(harness.elements['otp-a'].textContent).toBe('22222222');
+		expect(harness.elements['next-otp-a'].textContent).toBe('33333333');
+
+		perCardInterval.callback();
+		await flushMicrotasks();
+		expect(harness.generationCalls).toHaveLength(4);
+	});
+
+	it('skips countdown work while hidden and resumes through the shared scheduler', async () => {
+		const harness = createHarness([30]);
+		const initial = harness.api.updateOTP('a');
+		await harness.resolvePair(0, '111111', '222222');
+		await initial;
+		harness.api.startOTPInterval('a', harness.secrets[0]);
+
+		const perCardInterval = [...harness.intervalCallbacks.values()].find(({ delay }) => delay === 1000);
+		expect(perCardInterval, 'per-card countdown interval was not registered').toBeDefined();
+		harness.document.hidden = true;
+		await harness.dispatchDocumentEvent('visibilitychange');
+		harness.elements['progress-a'].style.width = 'sentinel';
+		harness.elements['otp-a'].textContent = '------';
+		harness.state.monotonicMs = 30_000;
+
+		perCardInterval.callback();
+		await flushMicrotasks();
+		expect(harness.elements['progress-a'].style.width).toBe('sentinel');
+		expect(harness.generationCalls).toHaveLength(2);
+
+		harness.document.hidden = false;
+		await harness.dispatchDocumentEvent('visibilitychange');
+		perCardInterval.callback();
+		await flushMicrotasks();
+		expect(harness.elements['progress-a'].style.width).toBe('100%');
+		expect(harness.generationCalls).toHaveLength(2);
+
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(4);
+		await harness.resolvePair(2, '222222', '333333');
+		expect(harness.elements['otp-a'].textContent).toBe('222222');
+		expect(harness.elements['next-otp-a'].textContent).toBe('333333');
+	});
+
+	it('does not queue a promotion when the page becomes hidden during calculation', async () => {
+		const harness = createHarness([30]);
+		const initial = harness.api.updateOTP('a');
+		await harness.resolvePair(0, '111111', '222222');
+		await initial;
+
+		harness.state.monotonicMs += 30_000;
+		const promotion = harness.api.updateOTP('a');
+		harness.document.hidden = true;
+		await harness.dispatchDocumentEvent('visibilitychange');
+		await harness.resolvePair(2, '222222', '333333');
+		await promotion;
+
+		expect(harness.elements['otp-a'].textContent).toBe('222222');
+		expect(harness.elements['next-otp-a'].textContent).toBe('333333');
+		expect(harness.requestAnimationFrame).not.toHaveBeenCalled();
+		expect(animationAdds(harness, 'a')).toEqual([]);
+		expect(harness.timeoutCallbacks.size).toBe(0);
+	});
+
+	it('cleans a held scheduler batch when the page becomes hidden', async () => {
+		const harness = createHarness([30, 30]);
+		const initialA = harness.api.updateOTP('a');
+		const initialB = harness.api.updateOTP('b');
+		await harness.resolvePair(0, '111111', '222222');
+		await harness.resolvePair(2, '333333', '444444');
+		await Promise.all([initialA, initialB]);
+		harness.api.startOTPInterval('a');
+		harness.api.startOTPInterval('b');
+
+		harness.state.monotonicMs = 30_000;
+		await harness.runWindowScheduler();
+		await harness.resolvePair(4, '222222', '555555');
+		expect(harness.requestAnimationFrame).not.toHaveBeenCalled();
+
+		harness.document.hidden = true;
+		await harness.dispatchDocumentEvent('visibilitychange');
+		await harness.resolvePair(6, '444444', '666666');
+
+		expect(harness.requestAnimationFrame).not.toHaveBeenCalled();
+		expect(animationAdds(harness, 'a')).toEqual([]);
+		expect(animationAdds(harness, 'b')).toEqual([]);
+		expect(harness.document.body.children).toHaveLength(0);
 	});
 
 	it('reuses an in-flight calculation and does not replay a queued promotion', async () => {
@@ -438,7 +662,7 @@ describe('OTP promotion scheduling', () => {
 		expect(animationAdds(harness, 'a')).toEqual(['otp-promote-current']);
 	});
 
-	it('retries an uncommitted scheduler update on the next tick in the same window', async () => {
+	it('backs off before retrying an uncommitted update in the same window', async () => {
 		const harness = createHarness([30]);
 
 		const initial = harness.api.updateOTP('a');
@@ -462,6 +686,12 @@ describe('OTP promotion scheduling', () => {
 		expect(harness.generationCalls).toHaveLength(4);
 
 		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(4);
+		harness.state.monotonicMs += 999;
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(4);
+		harness.state.monotonicMs += 1;
+		await harness.runWindowScheduler();
 		expect(harness.generationCalls).toHaveLength(6);
 		await harness.resolvePair(4, '222222', '333333');
 		await flushMicrotasks();
@@ -469,6 +699,134 @@ describe('OTP promotion scheduling', () => {
 
 		expect(harness.elements['otp-a'].textContent).toBe('222222');
 		expect(harness.elements['next-otp-a'].textContent).toBe('333333');
+	});
+
+	it('caps retries for a persistently failing window and resets at the next window', async () => {
+		const harness = createHarness([30]);
+
+		const initial = harness.api.updateOTP('a');
+		await harness.resolvePair(0, '111111', '222222');
+		await initial;
+		harness.api.startOTPInterval('a');
+
+		harness.state.monotonicMs = 30_000;
+		await harness.runWindowScheduler();
+		await harness.rejectPair(2);
+
+		const retryDelays = [1000, 2000, 4000, 8000];
+		for (const [retryIndex, delayMs] of retryDelays.entries()) {
+			harness.state.monotonicMs += delayMs - 1;
+			await harness.runWindowScheduler();
+			expect(harness.generationCalls).toHaveLength(4 + retryIndex * 2);
+			harness.state.monotonicMs += 1;
+			await harness.runWindowScheduler();
+			expect(harness.generationCalls).toHaveLength(6 + retryIndex * 2);
+			await harness.rejectPair(4 + retryIndex * 2);
+		}
+
+		// Five failed attempts exhaust this window even after the maximum backoff elapses.
+		harness.state.monotonicMs = 59_999;
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(12);
+
+		harness.state.monotonicMs = 60_000;
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(14);
+		await harness.resolvePair(12, '333333', '444444');
+		expect(harness.elements['otp-a'].textContent).toBe('333333');
+	});
+
+	it('invalidates a pending same-window attempt when the clock generation changes', async () => {
+		const harness = createHarness([30]);
+
+		const initial = harness.api.updateOTP('a');
+		await harness.resolvePair(0, '111111', '222222');
+		await initial;
+		harness.api.startOTPInterval('a');
+
+		harness.state.monotonicMs = 30_000;
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(4);
+
+		// Leave the original scheduler calculation unresolved, then start a fresh
+		// request for the new trusted-clock generation in the same TOTP window.
+		harness.api.trustedClock.generation += 1;
+		harness.api.refreshTOTPsAfterClockChange();
+		expect(harness.generationCalls).toHaveLength(6);
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(6);
+		await harness.rejectPair(4);
+
+		harness.state.monotonicMs += 1000;
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(8);
+		await harness.resolvePair(6, '222222', '333333');
+		expect(harness.elements['otp-a'].textContent).toBe('222222');
+		expect(harness.requestAnimationFrame).not.toHaveBeenCalled();
+
+		// The superseded request may finish later, but cannot overwrite the fresh result.
+		await harness.resolvePair(2, '123456', '234567');
+		expect(harness.elements['otp-a'].textContent).toBe('222222');
+		expect(harness.requestAnimationFrame).not.toHaveBeenCalled();
+	});
+
+	it('keeps a delayed HOTP initial result through background clock invalidation', async () => {
+		const harness = createHarness([30], [{ type: 'HOTP', counter: 42 }]);
+		const initialUpdate = harness.api.updateOTP('a');
+		expect(harness.generationCalls).toHaveLength(2);
+		expect(harness.generationCalls.map(({ counter }) => counter)).toEqual([42, 43]);
+
+		// A cached clock lets initial rendering continue while synchronization runs
+		// in the background. Its completion invalidates TOTP work, but HOTP is not
+		// time-based and has no interval that could recover a discarded first result.
+		harness.api.trustedClock.generation += 1;
+		harness.api.refreshTOTPsAfterClockChange();
+		await flushMicrotasks();
+		expect(harness.generationCalls).toHaveLength(2);
+
+		await harness.resolvePair(0, '123456', '234567');
+		await initialUpdate;
+
+		expect(harness.elements['otp-a'].textContent).toBe('123456');
+		expect(harness.elements['next-otp-a'].textContent).toBe('234567');
+		expect(harness.api.otpCalculator.generateTOTP).toHaveBeenCalledTimes(2);
+	});
+
+	it('still replaces delayed TOTP work after background clock invalidation', async () => {
+		const harness = createHarness([30]);
+		const staleUpdate = harness.api.updateOTP('a');
+		expect(harness.generationCalls).toHaveLength(2);
+
+		harness.api.trustedClock.generation += 1;
+		harness.api.refreshTOTPsAfterClockChange();
+		await flushMicrotasks();
+		expect(harness.generationCalls).toHaveLength(4);
+
+		await harness.resolvePair(2, '345678', '456789');
+		expect(harness.elements['otp-a'].textContent).toBe('345678');
+		expect(harness.elements['next-otp-a'].textContent).toBe('456789');
+
+		await harness.resolvePair(0, '123456', '234567');
+		await staleUpdate;
+		expect(harness.elements['otp-a'].textContent).toBe('345678');
+		expect(harness.elements['next-otp-a'].textContent).toBe('456789');
+		expect(harness.api.otpCalculator.generateTOTP).toHaveBeenCalledTimes(4);
+	});
+
+	it('refreshes countdown progress as soon as a scheduled window commits', async () => {
+		const harness = createHarness([30]);
+
+		const initial = harness.api.updateOTP('a');
+		await harness.resolvePair(0, '111111', '222222');
+		await initial;
+		harness.api.startOTPInterval('a');
+		harness.elements['progress-a'].style.width = '0%';
+
+		harness.state.monotonicMs = 30_000;
+		await harness.runWindowScheduler();
+		await harness.resolvePair(2, '222222', '333333');
+
+		expect(harness.elements['progress-a'].style.width).toBe('100%');
 	});
 
 	it('does not reuse an in-flight result after the secret material changes', async () => {
@@ -487,5 +845,170 @@ describe('OTP promotion scheduling', () => {
 
 		expect(harness.elements['otp-a'].textContent).toBe('345678');
 		expect(harness.elements['next-otp-a'].textContent).toBe('456789');
+	});
+
+	it('does not rescan the secrets array for every entry on a scheduler boundary', async () => {
+		const entryCount = 1000;
+		const harness = createHarness(Array(entryCount).fill(30));
+
+		for (const secret of harness.secrets) {
+			harness.api.startOTPInterval(secret.id, secret);
+		}
+		harness.secretAccessStats.reset();
+		harness.state.monotonicMs = 30_000;
+
+		await harness.runWindowScheduler();
+
+		expect(harness.generationCalls).toHaveLength(entryCount * 2);
+		expect(harness.secretAccessStats.idReads).toBeLessThanOrEqual(entryCount);
+		expect(harness.secretAccessStats.recordReads).toBeGreaterThanOrEqual(entryCount);
+		expect(harness.secretAccessStats.recordReads).toBeLessThanOrEqual(entryCount * 3);
+	});
+
+	it('keeps retry deadlines independent from forward and backward wall-clock jumps', async () => {
+		const harness = createHarness([30]);
+		harness.api.trustedClock.establishAnchor(BASE_TIME_MS, harness.state.monotonicMs);
+		const initial = harness.api.updateOTP('a');
+		await harness.resolvePair(0, '111111', '222222');
+		await initial;
+		harness.api.startOTPInterval('a');
+
+		harness.state.monotonicMs = 30_000;
+		await harness.runWindowScheduler();
+		await harness.rejectPair(2);
+		harness.api.otpCalculator.clearCache();
+
+		harness.state.wallClockAdjustmentMs = 24 * 60 * 60 * 1000;
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(4);
+
+		harness.state.wallClockAdjustmentMs = -24 * 60 * 60 * 1000;
+		harness.state.monotonicMs += 999;
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(4);
+
+		harness.state.monotonicMs += 1;
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(6);
+	});
+
+	it('holds mixed-period scheduler promotions until every candidate in the tick settles', async () => {
+		const harness = createHarness([30, 60]);
+		harness.state.monotonicMs = 30_000;
+		const initialA = harness.api.updateOTP('a');
+		const initialB = harness.api.updateOTP('b');
+		await harness.resolvePair(0, '111111', '222222');
+		await harness.resolvePair(2, '333333', '444444');
+		await Promise.all([initialA, initialB]);
+		harness.api.startOTPInterval('a');
+		harness.api.startOTPInterval('b');
+
+		harness.state.monotonicMs = 60_000;
+		await harness.runWindowScheduler();
+		await harness.resolvePair(4, '222222', '555555');
+		expect(harness.requestAnimationFrame).not.toHaveBeenCalled();
+		expect(harness.elements['otp-a'].textContent).toBe('111111');
+		expect(harness.elements['next-otp-a'].textContent).toBe('222222');
+		expect(harness.elements['otp-b'].textContent).toBe('333333');
+
+		await harness.resolvePair(6, '444444', '666666');
+		expect(harness.elements['otp-a'].textContent).toBe('222222');
+		expect(harness.elements['next-otp-a'].textContent).toBe('555555');
+		expect(harness.elements['otp-b'].textContent).toBe('444444');
+		expect(harness.elements['next-otp-b'].textContent).toBe('666666');
+		expect(harness.requestAnimationFrame).toHaveBeenCalledTimes(1);
+	});
+
+	it('holds clock-refresh promotions until every TOTP refresh settles', async () => {
+		const harness = createHarness([30, 60]);
+		harness.state.monotonicMs = 30_000;
+		const initialA = harness.api.updateOTP('a');
+		const initialB = harness.api.updateOTP('b');
+		await harness.resolvePair(0, '111111', '222222');
+		await harness.resolvePair(2, '333333', '444444');
+		await Promise.all([initialA, initialB]);
+
+		harness.state.monotonicMs = 60_000;
+		harness.api.trustedClock.generation += 1;
+		harness.api.refreshTOTPsAfterClockChange();
+		await harness.resolvePair(4, '222222', '555555');
+		expect(harness.requestAnimationFrame).not.toHaveBeenCalled();
+		expect(harness.elements['otp-a'].textContent).toBe('111111');
+		expect(harness.elements['next-otp-a'].textContent).toBe('222222');
+		expect(harness.elements['otp-b'].textContent).toBe('333333');
+
+		await harness.resolvePair(6, '444444', '666666');
+		expect(harness.elements['otp-a'].textContent).toBe('222222');
+		expect(harness.elements['next-otp-a'].textContent).toBe('555555');
+		expect(harness.elements['otp-b'].textContent).toBe('444444');
+		expect(harness.elements['next-otp-b'].textContent).toBe('666666');
+		expect(harness.requestAnimationFrame).toHaveBeenCalledTimes(1);
+	});
+
+	it('flushes successful batch commits when another candidate fails', async () => {
+		const harness = createHarness([30, 60]);
+		harness.state.monotonicMs = 30_000;
+		const initialA = harness.api.updateOTP('a');
+		const initialB = harness.api.updateOTP('b');
+		await harness.resolvePair(0, '111111', '222222');
+		await harness.resolvePair(2, '333333', '444444');
+		await Promise.all([initialA, initialB]);
+		harness.api.startOTPInterval('a');
+		harness.api.startOTPInterval('b');
+
+		harness.state.monotonicMs = 60_000;
+		await harness.runWindowScheduler();
+		await harness.resolvePair(4, '222222', '555555');
+		expect(harness.elements['otp-a'].textContent).toBe('111111');
+
+		await harness.rejectPair(6);
+		expect(harness.elements['otp-a'].textContent).toBe('222222');
+		expect(harness.elements['otp-b'].textContent).toBe('------');
+		expect(harness.requestAnimationFrame).toHaveBeenCalledTimes(1);
+	});
+
+	it('drops expired staged commits without locking the rest of the batch', async () => {
+		const harness = createHarness([30, 30]);
+		const initialA = harness.api.updateOTP('a');
+		const initialB = harness.api.updateOTP('b');
+		await harness.resolvePair(0, '111111', '222222');
+		await harness.resolvePair(2, '333333', '444444');
+		await Promise.all([initialA, initialB]);
+		harness.api.startOTPInterval('a');
+		harness.api.startOTPInterval('b');
+
+		harness.state.monotonicMs = 30_000;
+		await harness.runWindowScheduler();
+		await harness.resolvePair(4, '222222', '555555');
+		harness.state.monotonicMs = 60_000;
+		await harness.resolvePair(6, '444444', '666666');
+		expect(harness.generationCalls).toHaveLength(9);
+
+		harness.generationCalls[8].resolve('888888');
+		await flushMicrotasks();
+		expect(harness.elements['otp-a'].textContent).toBe('111111');
+		expect(harness.elements['otp-b'].textContent).toBe('666666');
+		expect(harness.requestAnimationFrame).not.toHaveBeenCalled();
+	});
+
+	it('replaces a same-context unbatched request before it can commit early', async () => {
+		const harness = createHarness([30]);
+		const initial = harness.api.updateOTP('a');
+		await harness.resolvePair(0, '111111', '222222');
+		await initial;
+		harness.api.startOTPInterval('a');
+
+		harness.state.monotonicMs = 30_000;
+		const unbatchedUpdate = harness.api.updateOTP('a');
+		await harness.runWindowScheduler();
+		expect(harness.generationCalls).toHaveLength(6);
+
+		await harness.resolvePair(2, '999999', '888888');
+		await unbatchedUpdate;
+		expect(harness.elements['otp-a'].textContent).toBe('111111');
+
+		await harness.resolvePair(4, '222222', '333333');
+		expect(harness.elements['otp-a'].textContent).toBe('222222');
+		expect(harness.requestAnimationFrame).toHaveBeenCalledTimes(1);
 	});
 });

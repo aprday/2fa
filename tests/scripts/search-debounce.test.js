@@ -37,6 +37,10 @@ function createHarness() {
     ];
     let renderCount = 0;
     async function renderFilteredSecrets() { renderCount++; }
+    function getServiceFamilyMetadata() {
+      return { familyMetadata: new Map(), identityBySecret: new WeakMap() };
+    }
+    function resolveServiceGroupName() { return ''; }
     ${getSearchCode()}
     return {
       scheduleSecretFilter,
